@@ -1,0 +1,102 @@
+[
+  {
+    "id": "RB-001",
+    "title": "Checkout API HTTP 503 Circuit Breaker & Redis Pool Exhaustion",
+    "service": "checkout-api",
+    "severity": "SEV-1",
+    "owner": "Payments Core (@checkout-oncall · #inc-checkout-warroom)",
+    "tags": ["redis", "503", "circuit-breaker", "ERR-CHK-5039", "kubernetes"],
+    "lastUpdated": "2026-10-14",
+    "content": "## Symptom\nAlert `Checkout5xxSpike` fires when HTTP 503 rate exceeds 4.2% over a 90-second rolling window, accompanied by application log code `ERR-CHK-5039: RedisConnectionPoolTimeout`.\n\n## Immediate Triage\n1. Check active pod restarts and Redis connection saturation in namespace `prod-checkout`:\n`kubectl -n prod-checkout logs -l app=checkout-api --tail=150 | grep ERR-CHK-5039`\n2. Inspect the Redis Enterprise cluster `redis-chk-prod-01` client count (`INFO clients`). Normal baseline is 420–650 connected clients; anything above 1,850 indicates leaked connections or a stalled Lua rate-limit script.\n\n## Mitigation & Rollback\n- If a recent deployment occurred within the last 45 minutes, execute immediate ArgoCD rollback:\n`argocd app rollback checkout-api-prod --revision $(argocd app history checkout-api-prod -o id | tail -n 2 | head -n 1)`\n- Force-reset idle Redis connections older than 120 seconds using the internal maintenance utility:\n`kubectl -n prod-checkout exec deploy/checkout-api -- node scripts/flush-idle-redis.js --max-idle=120`\n- Escalate to `#inc-checkout-warroom` and page `@checkout-oncall` if error rate remains above 1.5% for 5 minutes after mitigation."
+  },
+  {
+    "id": "RB-002",
+    "title": "Aurora PostgreSQL Primary Failover & Read-Replica Lag Mitigation",
+    "service": "aurora-postgres",
+    "severity": "SEV-1",
+    "owner": "Data Platform (@dba-oncall · #data-incidents)",
+    "tags": ["postgresql", "aurora", "replication-lag", "pgbouncer", "ERR-DB-4001"],
+    "lastUpdated": "2026-09-28",
+    "content": "## Symptom\nServices report stale reads or `ERR-DB-4001: ReadReplicaLagExceeded` when replica lag on cluster `pg-atlas-prod-01` crosses the internal SLA threshold of 1,800 ms for more than 2 minutes.\n\n## Diagnostic Queries\nConnect via bastion host to `pg-atlas-prod-01.internal:5432` and run:\n```sql\nSELECT client_addr, state, sent_lsn, write_lsn, replay_lsn,\n       EXTRACT(EPOCH FROM (now() - backend_start)) AS age_sec\nFROM pg_stat_replication;\n```\nCheck for long-running analytical queries blocking vacuum or WAL replay:\n```sql\nSELECT pid, now() - query_start AS duration, state, left(query, 120)\nFROM pg_stat_activity\nWHERE state <> 'idle' AND now() - query_start > interval '30 seconds'\nORDER BY duration DESC;\n```\n\n## Mitigation\n1. Terminate offending ad-hoc analytics queries exceeding 120 seconds using `SELECT pg_terminate_backend(<pid>);` (only for `reporting_ro` role; never terminate `ledger_writer`).\n2. Temporarily route checkout read traffic to the writer endpoint by flipping feature flag `db.route_reads_to_primary=true` in LaunchDarkly.\n3. Drain and reload PgBouncer pools on `pgbouncer-edge-01..04` with `PASTE RELOAD;` after failover completes. Expected recovery time is 90–150 seconds."
+  },
+  {
+    "id": "RB-003",
+    "title": "Kubernetes Ingress-NGINX OOMKilled & Edge Pod Eviction Triage",
+    "service": "edge-ingress",
+    "severity": "SEV-2",
+    "owner": "Cloud Infrastructure (@edge-oncall · #infra-edge)",
+    "tags": ["kubernetes", "nginx", "oomkilled", "eviction", "prod-edge"],
+    "lastUpdated": "2026-10-02",
+    "content": "## Symptom\nPods in namespace `prod-edge` enter `OOMKilled` (exit code 137) or `Evicted` state due to `ephemeral-storage` exhaustion during high-payload webhook bursts.\n\n## Verification\nRun `kubectl -n prod-edge get pods -l app.kubernetes.io/name=ingress-nginx -o wide` and check `kubectl -n prod-edge describe pod <pod-name>` for `Reason: OOMKilled`.\n\n## Standard Remediation\n1. Check if `client-body-buffer-size` was altered or if a tenant is uploading payloads > 50MB without signed S3 URLs.\n2. Standard Atlas memory limit for `prod-edge` ingress controllers is `2Gi` request / `4Gi` limit. Do not raise limits above `4Gi` without `#infra-edge` lead approval.\n3. Purge stuck buffered temp files or force-cycle evicted pods:\n`kubectl -n prod-edge delete pod --field-selector=status.phase=Failed`\n4. Enable emergency WAF body-size cap `WAF-RULE-204-MAXBODY-10M` in Cloudflare if traffic originates from a single ASN."
+  },
+  {
+    "id": "RB-004",
+    "title": "Kafka Consumer Group Lag Spike in Order-Fulfillment Pipeline",
+    "service": "kafka-fulfillment",
+    "severity": "SEV-2",
+    "owner": "Async Messaging (@messaging-oncall · #kafka-ops)",
+    "tags": ["kafka", "consumer-lag", "dlq", "orders.events.v3", "rebalance"],
+    "lastUpdated": "2026-09-19",
+    "content": "## Symptom\nConsumer group `fulfillment-worker-cg` on topic `orders.events.v3` (24 partitions) accumulates > 50,000 lag messages or enters continuous rebalance loops.\n\n## Root Causes & Checks\n1. Verify consumer group state:\n`kafka-consumer-groups.sh --bootstrap-server kafka-prod-01.internal:9092 --describe --group fulfillment-worker-cg`\n2. If `STATUS` shows `PreparingRebalance` repeatedly, inspect worker logs for `CommitFailedException` caused by processing time exceeding `max.poll.interval.ms` (configured at `45000ms` across Atlas workers).\n\n## Recovery Steps\n- Poison-pill messages failing schema validation after 3 retries must be routed to dead-letter topic `orders.dlq.v3` by toggling env `ENABLE_STRICT_DLQ_FORWARD=true` on `deploy/fulfillment-worker`.\n- Scale worker deployment from 12 to 24 replicas (1:1 partition parity; scaling past 24 provides zero benefit):\n`kubectl -n prod-fulfillment scale deploy/fulfillment-worker --replicas=24`\n- Replay dead-letter events only after fixing downstream inventory service latency using `scripts/replay-dlq.ts --topic=orders.dlq.v3 --rate=200/s`."
+  },
+  {
+    "id": "RB-005",
+    "title": "JWT Signing Key Rotation & Auth-Gateway 401 Storm",
+    "service": "atlas-auth-gw",
+    "severity": "SEV-1",
+    "owner": "Identity & Security (@iam-oncall · #sec-auth-ops)",
+    "tags": ["jwt", "jwks", "401", "ERR-AUTH-4017", "key-rotation"],
+    "lastUpdated": "2026-10-21",
+    "content": "## Symptom\nDownstream microservices reject valid bearer tokens with `ERR-AUTH-4017: UnknownKeyId (kid)` immediately after an automated or manual KMS key rotation.\n\n## Architecture Rule (Mandatory 24h Dual-Key Window)\nAtlas `atlas-auth-gw` publishes public keys at `https://auth.internal/.well-known/jwks.json` with a cache TTL of **300 seconds**. Every key rotation MUST retain the previous public key in the JWKS endpoint for **at least 24 hours** while signing new tokens with the new `kid`.\n\n## Emergency Recovery\n1. Inspect active JWKS kids:\n`curl -s https://auth.internal/.well-known/jwks.json | jq '.keys[].kid'`\n2. If the prior key was prematurely purged, restore the previous key version in AWS Secrets Manager (`atlas/prod/jwt-jwks-bundle`) and trigger an immediate config reload:\n`kubectl -n prod-iam rollout restart deploy/atlas-auth-gw`\n3. Clear downstream Envoy JWKS caches across edge gateways using `scripts/purge-envoy-jwks.sh --all-clusters`."
+  },
+  {
+    "id": "RB-006",
+    "title": "CDN Cache Stampede & Origin Shield Throttling",
+    "service": "cdn-edge",
+    "severity": "SEV-2",
+    "owner": "Web Platform (@web-oncall · #web-edge-ops)",
+    "tags": ["cdn", "cloudfront", "cache-stampede", "origin-shield", "RL-ORIGIN-75"],
+    "lastUpdated": "2026-08-30",
+    "content": "## Symptom\nSudden surge in origin CPU (> 85%) on `catalog-service` following a bulk cache invalidation (`/*`) on CloudFront distribution `E2ATLASPROD99`.\n\n## Prevention & Configuration\n- Origin Shield is pinned to `us-east-1`.\n- All catalog endpoints must emit `Cache-Control: public, max-age=300, stale-while-revalidate=60`.\n- Wildcard invalidations (`/*`) are prohibited during peak hours (08:00–20:00 UTC); use versioned asset hashes or surrogate-key purges.\n\n## Mitigation\n1. Enable emergency Origin Shield rate-limit policy `RL-ORIGIN-75` (caps origin forward rate at 75 req/s per POP) via Terraform variable `enable_emergency_origin_throttle = true`.\n2. Force-enable stale-if-error serving (`600s`) in Edge Lambda `atlas-edge-headers` so users receive cached catalog JSON while origin recovers."
+  },
+  {
+    "id": "RB-007",
+    "title": "Terraform State Lock Conflict & CI/CD Pipeline Recovery",
+    "service": "ci-terraform",
+    "severity": "SEV-3",
+    "owner": "Platform Engineering (@platform-oncall · #infra-approvals)",
+    "tags": ["terraform", "state-lock", "dynamodb", "s3", "ci-cd"],
+    "lastUpdated": "2026-09-11",
+    "content": "## Symptom\nGitHub Actions deployment job fails with `Error acquiring the state lock` referencing S3 bucket `atlas-tfstate-prod` and DynamoDB table `atlas-tf-locks`.\n\n## Safety Rules\nNEVER run `terraform force-unlock` without verifying that the locking CI runner has genuinely terminated! Concurrent `apply` runs corrupt production state.\n\n## Safe Unlock Procedure\n1. Read the Lock ID and `Who` / `Created` metadata from the CI error output.\n2. Confirm in GitHub Actions (`atlas-infra` repo) that the workflow run matching that timestamp is `Cancelled` or `Failed` and no active runner holds the lock.\n3. Post the Lock ID and runner screenshot in `#infra-approvals` and obtain 1 peer SRE `+1` reaction.\n4. Run `terraform force-unlock -force <LOCK_ID>` from the approved admin workspace and re-run `terraform plan` to verify zero unexpected drift."
+  },
+  {
+    "id": "RB-008",
+    "title": "Postmortem PM-2026-04: Billing Webhook Duplicate Charge Incident",
+    "service": "billing-webhooks",
+    "severity": "SEV-1",
+    "owner": "Billing & Ledger (@billing-oncall · #inc-billing)",
+    "tags": ["postmortem", "PM-2026-04", "idempotency", "billing", "redis"],
+    "lastUpdated": "2026-04-18",
+    "content": "## Incident Summary (PM-2026-04)\nOn 2026-04-12, 314 enterprise customers received duplicate invoice charges during a 14-minute payment gateway latency spike.\n\n## Root Cause\nThe `billing-webhook-consumer` retried timed-out HTTP 504 requests to the payment processor without forwarding the `X-Atlas-Idempotency-Key` header on retry attempts 2 and 3. Additionally, the local deduplication cache had a 10-minute TTL instead of the required 72-hour window.\n\n## Permanent Action Items & Current Standards\n1. All outbound charge calls MUST include `X-Atlas-Idempotency-Key: <invoice_id>:<attempt_epoch_bucket>`.\n2. Redis deduplication keys (`dedup:charge:<invoice_id>`) use a mandatory **72-hour TTL** (`259200` seconds).\n3. If duplicate charges are ever suspected, immediately pause `deploy/billing-webhook-consumer` (`replicas=0`) and run the audit/refund script:\n`python scripts/reconcile_invoices.py --window-hours=24 --dry-run`"
+  },
+  {
+    "id": "RB-009",
+    "title": "Prometheus & Alertmanager Severity Matrix and Escalation SLA",
+    "service": "observability",
+    "severity": "STANDARD",
+    "owner": "SRE Reliability Guild (#sre-reliability)",
+    "tags": ["sla", "alertmanager", "sev-1", "sev-2", "escalation", "pagerduty"],
+    "lastUpdated": "2026-10-05",
+    "content": "## Atlas Incident Severity Classification\n- **SEV-1 (Critical Customer Impact)**: Revenue-blocking outage, > 2% checkout failure, auth outage, or data loss risk. **Ack SLA: 5 minutes** via PagerDuty. Mandatory war room in `#warroom-sev1` and status page update within 15 minutes.\n- **SEV-2 (Degraded Performance / Partial Impact)**: Latency p99 > 2.5s, replica lag > 1800ms with fallback active, or single-region degradation. **Ack SLA: 15 minutes**. Coordinate in `#ops-triage`.\n- **SEV-3 (Non-Urgent / Tooling / Staging)**: CI lock issues, non-prod alerts, single-pod transient warnings. **Ack SLA: Next business day**.\n\n## Alertmanager Silencing Policy\nSilences longer than 4 hours require a linked Jira ticket ID (`OPS-XXXX`) in the comment field. Never silence `Checkout5xxSpike` or `AuthJwksFailure` alerts."
+  },
+  {
+    "id": "RB-010",
+    "title": "Zero-Downtime PostgreSQL Schema Migration Standard",
+    "service": "aurora-postgres",
+    "severity": "STANDARD",
+    "owner": "Data Platform (#data-migrations)",
+    "tags": ["migrations", "postgresql", "zero-downtime", "lock-timeout", "indexes"],
+    "lastUpdated": "2026-09-01",
+    "content": "## Mandatory Expand-and-Contract Pattern\nAll schema changes on production tables in `pg-atlas-prod-01` must follow the 3-phase expand-and-contract lifecycle:\n1. **Expand**: Add nullable columns or new tables; deploy dual-write application code.\n2. **Backfill**: Run throttled batch jobs (`5,000` rows/batch with `200ms` sleep) during off-peak hours.\n3. **Contract**: Drop old columns only after 2 full release cycles with zero readers.\n\n## Forbidden Operations & Guardrails\n- Every migration session MUST begin with `SET lock_timeout = '2000ms';` and `SET statement_timeout = '15000ms';` so blocked DDL aborts cleanly instead of queueing production traffic.\n- NEVER create indexes without `CREATE INDEX CONCURRENTLY`.\n- On tables exceeding **10 million rows** (e.g., `orders`, `ledger_entries`, `audit_logs`), adding a `NOT NULL` constraint directly is banned; add `CHECK (col IS NOT NULL) NOT VALID` followed by `VALIDATE CONSTRAINT`."
+  }
+]
